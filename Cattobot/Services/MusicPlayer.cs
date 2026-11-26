@@ -4,7 +4,6 @@ using Cattobot.Extensions;
 using Cattobot.Helpers;
 using Cattobot.Models;
 using Cattobot.Services.Abstractions;
-using Cattobot.Youtube.Gateway.Services.Abstractions;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using NetCord;
@@ -22,7 +21,7 @@ public class MusicPlayer(
 {
     public MusicPlayerContext State { get; set; } = new();
 
-    private CancellationTokenSource TrackCancellationTokenSource { get; set; } = new();
+    private CancellationTokenSource? _trackCts;
 
     public void StartQueueIfStopped(Guid? initialTrackItemId, CancellationToken ct = default)
     {
@@ -47,9 +46,6 @@ public class MusicPlayer(
 
     private async Task StartQueue(Guid? initialTrackItemId, CancellationToken ct = default)
     {
-        using var scope = serviceScopeFactory.CreateScope();
-        var queueRepo = scope.ServiceProvider.GetRequiredService<ITrackQueueRepository>();
-
         var voiceClient = voiceChatService.GetVoiceClient(State.GuildId);
 
         if (voiceClient == null) return;
@@ -61,19 +57,19 @@ public class MusicPlayer(
 
         State.Status = MusicPlayerStatus.Playing;
 
-        var queue = await queueRepo.GetOrCreate(State.GuildId, ct);
+        var queue = await WithRepo(x => x.GetOrCreate(State.GuildId, ct));
 
         if (initialTrackItemId != null)
         {
-            await queueRepo.SetCurrentItem(queue.Id, initialTrackItemId.Value, ct);
+            await WithRepo(x => x.SetCurrentItem(queue.Id, initialTrackItemId.Value, ct));
         }
 
-        var currentItem = await queueRepo.GetCurrentItem(queue.Id, ct);
+        var currentItem = await WithRepo(x => x.GetCurrentItem(queue.Id, ct));
 
         if (currentItem == null)
         {
-            currentItem = await queueRepo.GetFirstItem(queue.Id, ct);
-            await queueRepo.SetCurrentItem(queue.Id, currentItem?.Id, ct);
+            currentItem = await WithRepo(x => x.GetFirstItem(queue.Id, ct));
+            await WithRepo(x => x.SetCurrentItem(queue.Id, currentItem?.Id, ct));
         }
 
         try
@@ -86,12 +82,11 @@ public class MusicPlayer(
 
                 await SendPlayingNowMessage(currentItem);
 
+                using var trackCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                _trackCts = trackCts;
                 try
                 {
-                    TrackCancellationTokenSource.Dispose();
-                    TrackCancellationTokenSource = new CancellationTokenSource();
-
-                    await PlayTrack(opusStream, currentItem, TrackCancellationTokenSource.Token);
+                    await PlayTrack(opusStream, currentItem, _trackCts.Token);
                 }
                 catch (OperationCanceledException)
                 {
@@ -101,13 +96,17 @@ public class MusicPlayer(
                 {
                     await SendErrorMessage(currentItem, ex.Message);
                 }
+                finally
+                {
+                    _trackCts = null;
+                }
 
-                currentItem = await queueRepo.GetCurrentItem(queue.Id, ct);
+                currentItem = await WithRepo(x => x.GetCurrentItem(queue.Id, ct));
 
                 if (!State.IsSkipped)
                 {
-                    await queueRepo.SetCurrentItem(queue.Id, currentItem?.NextItemId, ct);
-                    currentItem = await queueRepo.GetCurrentItem(queue.Id, ct);
+                    await WithRepo(x => x.SetCurrentItem(queue.Id, currentItem?.NextItemId, ct));
+                    currentItem = await WithRepo(x => x.GetCurrentItem(queue.Id, ct));
                 }
 
                 if (State.IsSkipped) State.IsSkipped = false;
@@ -119,7 +118,7 @@ public class MusicPlayer(
         }
         finally
         {
-            await queueRepo.SetCurrentItem(queue.Id, null, ct);
+            await WithRepo(x => x.SetCurrentItem(queue.Id, null, CancellationToken.None));
             if (State.PlayingNowMessage != null) await DeletePlayingNowMessage();
             State.PlayingNowMessage = null;
             State.Status = MusicPlayerStatus.Stopped;
@@ -136,7 +135,7 @@ public class MusicPlayer(
 
         State.IsSkipped = true;
         
-        await TrackCancellationTokenSource.CancelAsync();
+        try { _trackCts?.Cancel(); } catch (ObjectDisposedException) { }
     }
 
     public async Task SkipForward(CancellationToken ct = default)
@@ -198,10 +197,10 @@ public class MusicPlayer(
         await SendPlayingNowMessage(currentItem);
     }
 
-    public async Task Stop()
+    public void Stop()
     {
         State.Status = MusicPlayerStatus.Stopped;
-        await TrackCancellationTokenSource.CancelAsync();
+        try { _trackCts?.Cancel(); } catch (ObjectDisposedException) { }
         CloseEncodingProcess();
     }
 
@@ -304,6 +303,18 @@ public class MusicPlayer(
         }
 
         return message;
+    }
+    
+    private async Task<T> WithRepo<T>(Func<ITrackQueueRepository, Task<T>> action)
+    {
+        using var scope = serviceScopeFactory.CreateScope();
+        return await action(scope.ServiceProvider.GetRequiredService<ITrackQueueRepository>());
+    }
+    
+    private async Task WithRepo(Func<ITrackQueueRepository, Task> action)
+    {
+        using var scope = serviceScopeFactory.CreateScope();
+        await action(scope.ServiceProvider.GetRequiredService<ITrackQueueRepository>());
     }
 
     private void CloseEncodingProcess()

@@ -1,8 +1,9 @@
 using Cattobot.Db.Models;
+using Cattobot.Models;
 using Cattobot.Services.Abstractions;
-using Cattobot.Youtube.Gateway.Services.Abstractions;
-using MapsterMapper;
-using YoutubeDLSharp.Metadata;
+using Microsoft.Extensions.Logging;
+using YoutubeExplode.Playlists;
+using YoutubeExplode.Videos;
 
 namespace Cattobot.Services;
 
@@ -10,46 +11,76 @@ public class TrackQueueService(
     ITrackQueueRepository queueRepo,
     ITrackRepository trackRepo,
     IYoutubeService youtubeService,
-    IMapper mapper
-    ) : ITrackQueueService
+    ILogger<TrackQueueService> logger)
+    : ITrackQueueService
 {
-    public async Task<(TrackQueueItemDb item, VideoData videoData)> EnqueueFromQuery(ulong guildId, ulong userId, string query, 
+    private const int MaxPlaylistItems = 100;
+
+    public async Task<EnqueueResult> EnqueueFromQuery(ulong guildId, ulong userId, string query,
         CancellationToken ct = default)
     {
+        query = query.Trim();
+
+        var url = Uri.IsWellFormedUriString(query, UriKind.Absolute)
+            ? query
+            : await youtubeService.GetYoutubeSearchResult(query, ct);
+
         var queue = await queueRepo.GetOrCreate(guildId, ct);
 
-        VideoData mediaInfo;
-        
-        if (Uri.IsWellFormedUriString(query, UriKind.Absolute))
+        var isPlaylist = VideoId.TryParse(url) is null && PlaylistId.TryParse(url) is not null;
+
+        List<TrackDb> tracks;
+        Playlist? playlist = null;
+
+        if (isPlaylist)
         {
-            mediaInfo = await youtubeService.GetYoutubeVideoInfo(query);
+            var playlistResult = await youtubeService.GetPlaylistVideos(url, MaxPlaylistItems, ct);
+            if (playlistResult.items.Count == 0)
+                throw new InvalidOperationException("The playlist is empty or unavailable");
+
+            tracks = playlistResult.items.Select(ToTrack).ToList();
+            playlist = playlistResult.playlist;
         }
         else
         {
-            var videoUrl = await youtubeService.GetYoutubeSearchResult(query);
-            mediaInfo = await youtubeService.GetYoutubeVideoInfo(videoUrl);
+            var video = await youtubeService.GetYoutubeVideoInfo(url, ct);
+            tracks = [ToTrack(video)];
         }
 
-        Guid itemId;
-        
-        if (mediaInfo.ResultType == MetadataType.Playlist)
-        {
-            var tracks = mapper.Map<List<TrackDb>>(mediaInfo.Entries);
-            var trackIds = await trackRepo.AddRange(tracks, ct);
-            itemId = await queueRepo.AppendRange(queue.Id, trackIds, userId, ct);
-        }
-        else
-        {
-            var trackDb = mapper.Map<TrackDb>(mediaInfo);
-            var trackId = await trackRepo.Add(trackDb, ct);
-            itemId = await queueRepo.Append(queue.Id, trackId, userId, ct);
-        }
-        
-        var trackItem = await queueRepo.GetItem(itemId, ct);
-        
-        // preload source
-        // _ = Task.Run(async () => await youtubeService.GetAudioStreamUrl(trackItem!.Track.ExternalUrl, ct), ct);
+        var trackIds = await trackRepo.AddRange(tracks, ct);
+        var firstItemId = await queueRepo.AppendRange(queue.Id, trackIds, userId, ct);
 
-        return (trackItem!, mediaInfo);
+        var firstItem = await queueRepo.GetItem(firstItemId, ct)
+                        ?? throw new InvalidOperationException("Queue item was not created");
+
+        PreloadSource(firstItem.Track.ExternalUrl);
+
+        return new EnqueueResult(firstItem, tracks.Count, isPlaylist, playlist);
+    }
+
+    private static TrackDb ToTrack(IVideo video) => new()
+    {
+        Title = video.Title,
+        ExternalUrl = video.Url,
+        // Add the other TrackDb fields here, for example:
+        // Author = video.Author.ChannelTitle,
+        // Duration = video.Duration,
+        // ThumbnailUrl = video.Thumbnails.GetWithHighestResolution().Url,
+    };
+
+    private void PreloadSource(string trackUrl)
+    {
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+                await youtubeService.GetAudioStreamUrl(trackUrl, cts.Token);
+            }
+            catch (Exception ex)
+            {
+                logger.LogDebug(ex, "Preload failed for {Url}", trackUrl);
+            }
+        });
     }
 }

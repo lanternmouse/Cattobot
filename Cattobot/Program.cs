@@ -5,7 +5,6 @@ using Cattobot.Services;
 using Cattobot.Services.Abstractions;
 using Cattobot.Services.Repositories;
 using Cattobot.Wikidata.Gateway;
-using Cattobot.Youtube.Gateway;
 using Mapster;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
@@ -100,9 +99,9 @@ public class Program
             # region Discord
 
             services.AddDiscordGateway(o =>
-            {
-                o.Intents = GatewayIntents.Guilds | GatewayIntents.Guilds | GatewayIntents.GuildVoiceStates;
-            })
+                {
+                    o.Intents = GatewayIntents.Guilds | GatewayIntents.GuildVoiceStates;
+                })
             .AddApplicationCommands()
             .AddComponentInteractions<ButtonInteraction, ButtonInteractionContext>();
 
@@ -117,7 +116,6 @@ public class Program
 
             # endregion
 
-            services.AddYoutubeIntegration(configuration);
             services.AddWikidataIntegration(configuration);
 
             services.AddScoped<IFilmRepository, FilmRepository>();

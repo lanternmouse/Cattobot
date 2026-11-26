@@ -23,5 +23,5 @@ public interface IMusicPlayer
 
     Task Pause(CancellationToken ct = default);
 
-    Task Stop();
+    void Stop();
 }

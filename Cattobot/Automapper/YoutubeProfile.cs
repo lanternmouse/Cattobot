@@ -1,7 +1,7 @@
 using Cattobot.Db.Models;
-using Cattobot.Youtube.Gateway.Models;
+using Cattobot.Models;
 using Mapster;
-using YoutubeDLSharp.Metadata;
+using YoutubeExplode.Videos;
 
 namespace Cattobot.Automapper;
 
@@ -18,13 +18,13 @@ public class YoutubeProfile : IRegister
             .Map(d => d.ExternalUrl, s => "https://www.youtube.com/watch?v=" + s.VideoDetails.VideoId)
             .Map(d => d.ThumbnailUrl, s => s.VideoDetails.Thumbnail.Thumbnails.Last().Url);
 
-        config.NewConfig<VideoData, TrackDb>()
+        config.NewConfig<Video, TrackDb>()
             .Map(d => d.Id, s => Guid.Empty)
             .Map(d => d.Title, s => s.Title)
-            .Map(d => d.Artist, s => s.Channel)
-            .Map(d => d.ArtistUrl, s => s.ChannelUrl)
-            .Map(d => d.Duration, s => (int)(s.Duration ?? 0))
-            .Map(d => d.ExternalUrl, s => s.WebpageUrl ?? s.Url)
+            .Map(d => d.Artist, s => s.Author.ChannelTitle)
+            .Map(d => d.ArtistUrl, s => s.Author.ChannelUrl)
+            .Map(d => d.Duration, s => (s.Duration ?? TimeSpan.Zero).TotalSeconds)
+            .Map(d => d.ExternalUrl, s => s.Url)
             .Map(d => d.ThumbnailUrl, s => s.Thumbnails.Last().Url);
     }
 }

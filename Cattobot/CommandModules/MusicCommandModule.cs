@@ -6,7 +6,6 @@ using Microsoft.Extensions.Logging;
 using NetCord;
 using NetCord.Rest;
 using NetCord.Services.ApplicationCommands;
-using YoutubeDLSharp.Metadata;
 
 namespace Cattobot.CommandModules;
 
@@ -45,21 +44,24 @@ public class MusicCommandModule(
 
             var player = musicPlayerManager.GetOrCreate(guild.Id);
             player.SetTextChannel(Context.Channel);
-            player.StartQueueIfStopped(enqueued.item.Id);
+            player.StartQueueIfStopped(enqueued.FirstItem.Id);
 
-            if (enqueued.videoData.ResultType != MetadataType.Playlist)
+            if (!enqueued.IsPlaylist)
             {
                 await FollowupAsync(new InteractionMessageProperties()
-                    .WithContent($":cd: В очередь добавлен трек **{enqueued.item.Track.Title}**")
-                    .WithEmbeds([EmbedPropertiesProvider.GetTrackItemEmbed(enqueued.item)])
-                    .WithComponents([ComponentsPropertiesProvider.AddedTrackItemComponents(enqueued.item)]));
+                    .WithContent($":cd: В очередь добавлен трек **{enqueued.FirstItem.Track.Title}**")
+                    .WithEmbeds([EmbedPropertiesProvider.GetTrackItemEmbed(enqueued.FirstItem)])
+                    .WithComponents([ComponentsPropertiesProvider.AddedTrackItemComponents(enqueued.FirstItem)]));
             }
             else
             {
                 await FollowupAsync(new InteractionMessageProperties()
-                    .WithContent($":cd: В очередь добавлен плейлист **{enqueued.videoData.Title}**")
+                    .WithContent($":cd: В очередь добавлен плейлист **{enqueued.Playlist!.Title}**")
                     .WithEmbeds(
-                        [EmbedPropertiesProvider.GetPlaylistItemEmbed(enqueued.videoData, enqueued.item.UserId)]));
+                    [
+                        EmbedPropertiesProvider.GetPlaylistItemEmbed(enqueued.FirstItem, enqueued.Playlist,
+                            enqueued.FirstItem.UserId)
+                    ]));
                 // .WithComponents([ComponentsPropertiesProvider.AddedPlaylistItemComponents(enqueued.item)]));
             }
         }

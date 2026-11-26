@@ -1,9 +1,8 @@
 using System.Globalization;
 using Cattobot.Db.Models;
 using Cattobot.Extensions;
-using Cattobot.Helpers;
 using NetCord.Rest;
-using YoutubeDLSharp.Metadata;
+using YoutubeExplode.Playlists;
 
 namespace Cattobot.Services;
 
@@ -109,33 +108,33 @@ public static class EmbedPropertiesProvider
     
     # region Music
 
-    public static EmbedProperties GetPlaylistItemEmbed(VideoData item, ulong userId)
+    public static EmbedProperties GetPlaylistItemEmbed(TrackQueueItemDb item, Playlist? playlist, ulong userId)
     {
         var fields = new List<EmbedFieldProperties>();
         
         var props = new EmbedProperties()
         {
-            Title = item.Title,
-            Url = item.WebpageUrl ?? item.Url,
+            Title = playlist!.Title,
+            Url = playlist.Url,
             Fields = fields
         };
 
-        if (item.Thumbnails.Length > 0)
+        if (playlist.Thumbnails.Count > 0)
         {
-            var url = item.Thumbnails.Length > 1 ? item.Thumbnails[^2].Url : item.Thumbnails[^1].Url;
+            var url = playlist.Thumbnails.Count > 1 ? playlist.Thumbnails[^2].Url : playlist.Thumbnails[^1].Url;
             props.Thumbnail = new EmbedThumbnailProperties(url);
         }
 
-        props.Author = item.Channel == null
+        props.Author = playlist.Author == null
             ? new EmbedAuthorProperties
             {
-                Url = item.Entries.FirstOrDefault()?.ChannelUrl,
-                Name = item.Entries.FirstOrDefault()?.Channel,
+                Url = item.Track.ArtistUrl,
+                Name = item.Track.Title,
             }
             : new EmbedAuthorProperties
             {
-                Url = item.ChannelUrl,
-                Name = item.Channel,
+                Url = playlist.Author.ChannelUrl,
+                Name = playlist.Author.ChannelTitle,
             };
         
         fields.Add(new EmbedFieldProperties
@@ -149,15 +148,15 @@ public static class EmbedPropertiesProvider
         {
             Name = "Кол-во",
             Inline = true,
-            Value = item.Entries.Length.ToString()
+            Value = playlist.Count.ToString()
         });
 
-        fields.Add(new EmbedFieldProperties
-        {
-            Name = "Длительность",
-            Inline = true,
-            Value = TimeOnly.FromTimeSpan(TimeSpan.FromSeconds(item.Entries.Sum(e => e.Duration ?? 0))).ToNiceDuration()
-        });
+        // fields.Add(new EmbedFieldProperties
+        // {
+        //     Name = "Длительность",
+        //     Inline = true,
+        //     Value = TimeOnly.FromTimeSpan(TimeSpan.FromSeconds(item.Entries.Sum(e => e.Duration ?? 0))).ToNiceDuration()
+        // });
 
         return props;
     }

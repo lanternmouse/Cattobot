@@ -1,5 +1,5 @@
 using Cattobot.Extensions;
-using Cattobot.Youtube.Gateway.Services.Abstractions;
+using Cattobot.Services.Abstractions;
 using Microsoft.Extensions.Caching.Memory;
 using NetCord;
 using NetCord.Rest;

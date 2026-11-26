@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Cattobot.Db.Models.Enums;
 using Cattobot.Models;
 using Cattobot.Services.Abstractions;
@@ -8,11 +9,11 @@ public class MusicPlayerManager(
     IServiceProvider serviceProvider)
     : IMusicPlayerManager
 {
-    private Dictionary<ulong, MusicPlayer> MusicPlayers { get; set; } = new();
+    private readonly ConcurrentDictionary<ulong, MusicPlayer> _players = new();
 
     public MusicPlayer GetOrCreate(ulong guildId)
     {
-        if (MusicPlayers.TryGetValue(guildId, out var player))
+        if (_players.TryGetValue(guildId, out var player))
             return player;
 
         player = serviceProvider.GetService(typeof(IMusicPlayer)) as MusicPlayer;
@@ -23,18 +24,18 @@ public class MusicPlayerManager(
             Status = MusicPlayerStatus.Stopped
         };
 
-        MusicPlayers[guildId] = player;
+        _players[guildId] = player;
 
         return player;
     }
     
-    public async Task Drop(ulong guildId)
+    public void Drop(ulong guildId)
     {
-        if (MusicPlayers.TryGetValue(guildId, out var player))
+        if (_players.TryGetValue(guildId, out var player))
         {
-            await player.Stop();
+            player.Stop();
         }
 
-        MusicPlayers.Remove(guildId, out _);
+        _players.Remove(guildId, out _);
     }
 }
