@@ -118,6 +118,8 @@ public class Program
 
             services.AddWikidataIntegration(configuration);
 
+            services.AddSingleton<IYoutubeService, YoutubeService>();
+
             services.AddScoped<IFilmRepository, FilmRepository>();
             services.AddScoped<ITrackQueueRepository, TrackQueueRepository>();
             services.AddScoped<ITrackRepository, TrackRepository>();
