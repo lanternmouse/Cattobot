@@ -22,6 +22,7 @@ public interface IMusicPlayer
     Task Resume(CancellationToken ct = default);
 
     Task Pause(CancellationToken ct = default);
+    void NotifyVoiceClientChanged();
 
     void Stop();
 }

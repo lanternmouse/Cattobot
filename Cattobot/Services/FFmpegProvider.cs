@@ -6,29 +6,21 @@ public static class FFmpegProvider
 {
     public static Process StartEncodeProcess(string input)
     {
-        ProcessStartInfo startInfo = new("ffmpeg")
+        var startInfo = new ProcessStartInfo("ffmpeg")
         {
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = false,
-            CreateNoWindow = true,
-            Arguments = string.Join(" ", [
-                "-reconnect", "1",
-                "-reconnect_streamed", "1",
-                "-reconnect_delay_max", "5",
-                "-i", input,
-                "-ar", "48000",
-                "-ac", "2",
-                "-f", "s16le",
-                "-loglevel", "8",
-                "pipe:1"
-            ]),
+            RedirectStandardOutput = true
         };
 
-        var proc = Process.Start(startInfo)!;
-        
-        proc.ErrorDataReceived += (_, e) => Console.WriteLine(e.Data);
-        
-        return proc;
+        foreach (var arg in new[]
+                 {
+                     "-i", input,
+                     "-f", BitConverter.IsLittleEndian ? "f32le" : "f32be",
+                     "-ar", "48000",
+                     "-ac", "2",
+                     "pipe:1",
+                 })
+            startInfo.ArgumentList.Add(arg);
+
+        return Process.Start(startInfo)!;
     }
 }

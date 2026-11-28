@@ -2,6 +2,7 @@ using Cattobot.Db.Models;
 using Cattobot.Models;
 using Cattobot.Services.Abstractions;
 using Microsoft.Extensions.Logging;
+using YoutubeExplode.Common;
 using YoutubeExplode.Playlists;
 using YoutubeExplode.Videos;
 
@@ -62,10 +63,10 @@ public class TrackQueueService(
     {
         Title = video.Title,
         ExternalUrl = video.Url,
-        // Add the other TrackDb fields here, for example:
-        // Author = video.Author.ChannelTitle,
-        // Duration = video.Duration,
-        // ThumbnailUrl = video.Thumbnails.GetWithHighestResolution().Url,
+        Artist = video.Author.ChannelTitle,
+        ArtistUrl =  video.Author.ChannelUrl,
+        Duration = (int?)video.Duration?.TotalSeconds ?? 0,
+        ThumbnailUrl = video.Thumbnails.GetWithHighestResolution().Url,
     };
 
     private void PreloadSource(string trackUrl)

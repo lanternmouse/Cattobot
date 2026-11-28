@@ -1,7 +1,9 @@
+using System.Collections.Concurrent;
 using Cattobot.Models;
 using Cattobot.Services.Abstractions;
 using NetCord.Gateway;
 using NetCord.Gateway.Voice;
+using NetCord.Logging;
 
 namespace Cattobot.Services;
 
@@ -9,8 +11,9 @@ public class VoiceChatService : IVoiceChatService
 {
     private readonly GatewayClient _discordClient;
     private readonly IMusicPlayerManager _musicPlayerManager;
-    private readonly Dictionary<ulong, VoiceChat> _voiceClients = [];
-    
+    private readonly ConcurrentDictionary<ulong, VoiceChat> _voiceClients = new();
+    private readonly ConcurrentDictionary<ulong, SemaphoreSlim> _locks = new();
+
     public VoiceChatService(GatewayClient discordClient, IMusicPlayerManager musicPlayerManager)
     {
         discordClient.VoiceStateUpdate += HandleVoiceStateUpdate;
@@ -28,44 +31,68 @@ public class VoiceChatService : IVoiceChatService
     {
         return _voiceClients.GetValueOrDefault(guildId)?.ChannelId;
     }
-    
+
     public async Task<VoiceChat> TryConnect(ulong guildId, ulong channelId)
     {
-        var cancellationToken = new CancellationTokenSource(TimeSpan.FromSeconds(10)).Token;
-        
-        if (!_voiceClients.TryGetValue(guildId, out var voiceChat))
+        var gate = _locks.GetOrAdd(guildId, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync();
+        try
         {
-            voiceChat = new VoiceChat
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+            if (_voiceClients.TryGetValue(guildId, out var existing) && existing.VoiceClient != null)
             {
-                ChannelId = channelId,
-                VoiceClient = null,
-            };
-            
-            _voiceClients[guildId] = voiceChat;
+                if (existing.ChannelId == channelId) return existing;
 
-            var voiceClient = await _discordClient.JoinVoiceChannelAsync(guildId, channelId,
-                cancellationToken: cancellationToken);
+                var previous = existing.ChannelId;
+                existing.ChannelId = channelId; // set first so the handler ignores it
+                try
+                {
+                    await _discordClient.UpdateVoiceStateAsync(
+                        new VoiceStateProperties(guildId, channelId), cancellationToken: cts.Token);
+                }
+                catch
+                {
+                    existing.ChannelId = previous;
+                    throw;
+                }
 
-            await voiceClient.StartAsync(cancellationToken);
-            await voiceClient.EnterSpeakingStateAsync(new SpeakingProperties(SpeakingFlags.Microphone),
-                cancellationToken: cancellationToken);
-            
-            voiceChat.VoiceClient = voiceClient;
-            
-            return voiceChat;
+                return existing;
+            }
+
+            var chat = new VoiceChat { ChannelId = channelId, VoiceClient = null };
+            _voiceClients[guildId] = chat; // needed so the join's own event isn't treated as stray
+            try
+            {
+                var client =
+                    await _discordClient.JoinVoiceChannelAsync(guildId, channelId, 
+                        configuration: new VoiceClientConfiguration()
+                        {
+                            Logger = new ConsoleLogger()
+                        },
+                        cancellationToken: cts.Token);
+                await client.StartAsync(cts.Token);
+                await client.EnterSpeakingStateAsync(new SpeakingProperties(SpeakingFlags.Microphone),
+                    cancellationToken: cts.Token);
+                chat.VoiceClient = client;
+                return chat;
+            }
+            catch
+            {
+                _voiceClients.TryRemove(guildId, out _);
+                throw;
+            }
         }
-
-        await _discordClient.UpdateVoiceStateAsync(new VoiceStateProperties(guildId, channelId),
-            cancellationToken: cancellationToken);
-        voiceChat.ChannelId = channelId;
-
-        return voiceChat;
+        finally
+        {
+            gate.Release();
+        }
     }
-    
+
     public async Task Disconnect(ulong guildId)
     {
         await _discordClient.UpdateVoiceStateAsync(new VoiceStateProperties(guildId, null));
-        _voiceClients.Remove(guildId);
+        _voiceClients.TryRemove(guildId, out _);
     }
 
     private async ValueTask HandleVoiceStateUpdate(VoiceState state)
@@ -74,7 +101,7 @@ public class VoiceChatService : IVoiceChatService
 
         if (state.ChannelId == null)
         {
-            _voiceClients.Remove(state.GuildId);
+            _voiceClients.TryRemove(state.GuildId, out _);
             _musicPlayerManager.Drop(state.GuildId);
         }
         else
@@ -87,7 +114,7 @@ public class VoiceChatService : IVoiceChatService
 
             if (voiceClient.ChannelId != state.ChannelId)
             {
-                _voiceClients.Remove(state.GuildId);
+                _voiceClients.TryRemove(state.GuildId, out _);
 
                 await TryConnect(state.GuildId, state.ChannelId.Value);
                 

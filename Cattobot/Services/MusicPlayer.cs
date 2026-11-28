@@ -17,219 +17,472 @@ public class MusicPlayer(
     ILogger<MusicPlayer> logger,
     IServiceScopeFactory serviceScopeFactory,
     IVoiceChatService voiceChatService)
-    : IMusicPlayer
+    : IMusicPlayer, IDisposable
 {
-    public MusicPlayerContext State { get; set; } = new();
+    private const int MaxConsecutiveFailures = 3;
+    private const int MaxReplaysPerTrack = 2;
+    private static readonly TimeSpan VoiceClientWaitTimeout = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan StopTimeout = TimeSpan.FromSeconds(5);
 
+    private readonly Lock _gate = new();
+    private readonly Lock _processLock = new();
+
+    private CancellationTokenSource? _loopCts;
     private CancellationTokenSource? _trackCts;
+    private Task _loopTask = Task.CompletedTask;
+    private bool _restartRequested;
+    private bool _disposed;
 
+    public MusicPlayerContext State { get; set; } = new();
+    
     public void StartQueueIfStopped(Guid? initialTrackItemId, CancellationToken ct = default)
     {
-        if (State.Status != MusicPlayerStatus.Stopped) return;
-        _ = Task.Run(async () => await StartQueue(initialTrackItemId, ct), ct);
+        if (voiceChatService.GetVoiceClient(State.GuildId) == null) return;
+
+        lock (_gate)
+        {
+            if (_disposed || State.Status != MusicPlayerStatus.Stopped) return;
+
+            State.Status = MusicPlayerStatus.Playing;
+            State.IsSkipped = false;
+            _restartRequested = false;
+
+            var loopCts = new CancellationTokenSource();
+            _loopCts = loopCts;
+            
+            var previous = _loopTask;
+            _loopTask = Task.Run(() => RunQueueSafe(initialTrackItemId, previous, loopCts), CancellationToken.None);
+        }
     }
 
-    public void SetTextChannel(TextChannel textChannel)
+    public void Stop() => _ = RequestStop();
+
+    public async Task StopAsync()
     {
-        State.TextChannel = textChannel;
+        var loop = RequestStop();
+        try
+        {
+            await loop.WaitAsync(StopTimeout);
+        }
+        catch (TimeoutException)
+        {
+            logger.LogWarning("Queue loop for guild {GuildId} did not stop in time", State.GuildId);
+        }
     }
 
-    public void SetCommandInteractionToFollowup(ApplicationCommandInteraction interaction)
+    public void Dispose()
     {
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+        }
+
+        Stop();
+    }
+    
+    public void NotifyVoiceClientChanged()
+    {
+        CancellationTokenSource? trackCts;
+        lock (_gate)
+        {
+            trackCts = _trackCts;
+            if (trackCts != null) _restartRequested = true;
+        }
+
+        Cancel(trackCts);
+    }
+
+    private Task RequestStop()
+    {
+        CancellationTokenSource? loopCts;
+        CancellationTokenSource? trackCts;
+        Task loop;
+
+        lock (_gate)
+        {
+            State.Status = MusicPlayerStatus.Stopped;
+            loopCts = _loopCts;
+            trackCts = _trackCts;
+            loop = _loopTask;
+        }
+
+        Cancel(loopCts);
+        Cancel(trackCts);
+        CloseEncodingProcess();
+
+        return loop;
+    }
+
+    private static void Cancel(CancellationTokenSource? cts)
+    {
+        try { cts?.Cancel(); }
+        catch (ObjectDisposedException) { }
+    }
+    
+    public void SetTextChannel(TextChannel textChannel) => State.TextChannel = textChannel;
+
+    public void SetCommandInteractionToFollowup(ApplicationCommandInteraction interaction) =>
         State.CommandInteractionToReply = interaction;
-    }
 
-    public void SetButtonInteractionToFollowup(ButtonInteraction interaction)
-    {
+    public void SetButtonInteractionToFollowup(ButtonInteraction interaction) =>
         State.ButtonInteractionToReply = interaction;
+    
+    private async Task RunQueueSafe(Guid? initialTrackItemId, Task previousLoop, CancellationTokenSource loopCts)
+    {
+        try
+        {
+            try
+            {
+                await previousLoop;
+            }
+            catch
+            {
+                // ignore
+            }
+
+            await RunQueue(initialTrackItemId, loopCts);
+        }
+        catch (OperationCanceledException)
+        {
+            // normal stop
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "Queue loop crashed for guild {GuildId}", State.GuildId);
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                if (ReferenceEquals(_loopCts, loopCts))
+                {
+                    State.Status = MusicPlayerStatus.Stopped;
+                    _loopCts = null;
+                }
+            }
+
+            loopCts.Dispose();
+        }
     }
 
-    private async Task StartQueue(Guid? initialTrackItemId, CancellationToken ct = default)
+    private async Task RunQueue(Guid? initialTrackItemId, CancellationTokenSource loopCts)
     {
-        var voiceClient = voiceChatService.GetVoiceClient(State.GuildId);
-
-        if (voiceClient == null) return;
-        
-        await using var voiceStream = voiceClient.CreateVoiceStream();
-
-        await using var opusStream = new OpusEncodeStream(voiceStream, PcmFormat.Short, VoiceChannels.Stereo,
-            OpusApplication.Audio);
-
-        State.Status = MusicPlayerStatus.Playing;
+        var ct = loopCts.Token;
+        ct.ThrowIfCancellationRequested();
 
         var queue = await WithRepo(x => x.GetOrCreate(State.GuildId, ct));
 
-        if (initialTrackItemId != null)
-        {
-            await WithRepo(x => x.SetCurrentItem(queue.Id, initialTrackItemId.Value, ct));
-        }
-
-        var currentItem = await WithRepo(x => x.GetCurrentItem(queue.Id, ct));
-
-        if (currentItem == null)
-        {
-            currentItem = await WithRepo(x => x.GetFirstItem(queue.Id, ct));
-            await WithRepo(x => x.SetCurrentItem(queue.Id, currentItem?.Id, ct));
-        }
-
         try
         {
-            while (State.Status != MusicPlayerStatus.Stopped && voiceClient != null)
+            if (initialTrackItemId != null)
+                await WithRepo(x => x.SetCurrentItem(queue.Id, initialTrackItemId.Value, ct));
+
+            var currentItem = await WithRepo(x => x.GetCurrentItem(queue.Id, ct));
+
+            if (currentItem == null)
             {
-                State.Status = MusicPlayerStatus.Playing;
+                currentItem = await WithRepo(x => x.GetFirstItem(queue.Id, ct));
+                await WithRepo(x => x.SetCurrentItem(queue.Id, currentItem?.Id, ct));
+            }
 
-                if (currentItem == null) break;
+            var failures = 0;
+            var replays = 0;
 
-                await SendPlayingNowMessage(currentItem);
+            while (currentItem != null)
+            {
+                ct.ThrowIfCancellationRequested();
 
                 using var trackCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                _trackCts = trackCts;
+
+                var skippedBeforeStart = false;
+                lock (_gate)
+                {
+                    if (State.IsSkipped)
+                    {
+                        State.IsSkipped = false;
+                        skippedBeforeStart = true;
+                    }
+                    else
+                    {
+                        _restartRequested = false;
+                        _trackCts = trackCts;
+                        if (State.Status == MusicPlayerStatus.Paused) State.Status = MusicPlayerStatus.Playing;
+                    }
+                }
+
+                if (skippedBeforeStart)
+                {
+                    currentItem = await WithRepo(x => x.GetCurrentItem(queue.Id, ct));
+                    continue;
+                }
+
+                var played = currentItem;
+                var voiceLost = false;
+                var replay = false;
+
                 try
                 {
-                    await PlayTrack(opusStream, currentItem, _trackCts.Token);
-                }
-                catch (OperationCanceledException)
-                {
-                    // ignore
-                }
-                catch (Exception ex)
-                {
-                    await SendErrorMessage(currentItem, ex.Message);
+                    var voiceClient = await WaitForVoiceClientAsync(ct);
+
+                    if (voiceClient == null)
+                    {
+                        voiceLost = true;
+                    }
+                    else
+                    {
+                        if (!trackCts.IsCancellationRequested)
+                            await SendPlayingNowMessage(played);
+
+                        try
+                        {
+                            await PlayOnClientAsync(voiceClient, played, trackCts.Token);
+                            failures = 0;
+                            replays = 0;
+                        }
+                        catch (OperationCanceledException) when (trackCts.IsCancellationRequested)
+                        {
+                            // ignore
+                        }
+                        catch (Exception ex)
+                        {
+                            if (!ReferenceEquals(voiceChatService.GetVoiceClient(State.GuildId), voiceClient))
+                            {
+                                logger.LogWarning(ex, "Voice client replaced during playback in guild {GuildId}",
+                                    State.GuildId);
+                                replay = true;
+                            }
+                            else
+                            {
+                                failures++;
+                                logger.LogError(ex, "Track playback failed in guild {GuildId}", State.GuildId);
+                                await SendErrorMessage(played, ex.Message);
+                            }
+                        }
+                    }
                 }
                 finally
                 {
-                    _trackCts = null;
+                    lock (_gate) { _trackCts = null; }
                 }
 
-                currentItem = await WithRepo(x => x.GetCurrentItem(queue.Id, ct));
-
-                if (!State.IsSkipped)
+                if (voiceLost)
                 {
-                    await WithRepo(x => x.SetCurrentItem(queue.Id, currentItem?.NextItemId, ct));
-                    currentItem = await WithRepo(x => x.GetCurrentItem(queue.Id, ct));
+                    logger.LogWarning("No voice client for guild {GuildId}, stopping queue", State.GuildId);
+                    break;
                 }
 
-                if (State.IsSkipped) State.IsSkipped = false;
-
-                voiceClient = voiceChatService.GetVoiceClient(State.GuildId);
+                bool skipped, restarted;
+                lock (_gate)
+                {
+                    skipped = State.IsSkipped;
+                    State.IsSkipped = false;
+                    restarted = _restartRequested;
+                    _restartRequested = false;
+                }
 
                 ct.ThrowIfCancellationRequested();
+
+                if (failures >= MaxConsecutiveFailures)
+                {
+                    logger.LogWarning("Too many consecutive failures in guild {GuildId}, stopping queue",
+                        State.GuildId);
+                    break;
+                }
+
+                var latest = await WithRepo(x => x.GetCurrentItem(queue.Id, ct));
+
+                // Advance only if nobody else moved the queue pointer while this track was playing.
+                if (!skipped && latest != null && latest.Id == played.Id)
+                {
+                    if (restarted || replay)
+                    {
+                        if (replay && ++replays > MaxReplaysPerTrack) break;
+                    }
+                    else
+                    {
+                        await WithRepo(x => x.SetCurrentItem(queue.Id, latest.NextItemId, ct));
+                        latest = await WithRepo(x => x.GetCurrentItem(queue.Id, ct));
+                    }
+                }
+
+                currentItem = latest;
             }
         }
         finally
         {
-            await WithRepo(x => x.SetCurrentItem(queue.Id, null, CancellationToken.None));
-            if (State.PlayingNowMessage != null) await DeletePlayingNowMessage();
-            State.PlayingNowMessage = null;
-            State.Status = MusicPlayerStatus.Stopped;
+            lock (_gate)
+            {
+                if (ReferenceEquals(_loopCts, loopCts)) State.Status = MusicPlayerStatus.Stopped;
+            }
+
+            try { await WithRepo(x => x.SetCurrentItem(queue.Id, null, CancellationToken.None)); }
+            catch (Exception ex) { logger.LogError(ex, "Failed to reset queue in guild {GuildId}", State.GuildId); }
+
+            await DeletePlayingNowMessage();
+        }
+    }
+
+    private async Task<VoiceClient?> WaitForVoiceClientAsync(CancellationToken ct)
+    {
+        var deadline = DateTime.UtcNow + VoiceClientWaitTimeout;
+
+        while (true)
+        {
+            var client = voiceChatService.GetVoiceClient(State.GuildId);
+            if (client != null) return client;
+            if (DateTime.UtcNow >= deadline) return null;
+
+            await Task.Delay(250, ct);
+        }
+    }
+    
+    private async Task PlayOnClientAsync(VoiceClient voiceClient, TrackQueueItemDb trackItem, CancellationToken ct)
+    {
+        var sourceUrl = await youtubeService.GetAudioStreamUrl(trackItem.Track.ExternalUrl, ct);
+        ct.ThrowIfCancellationRequested();
+
+        await voiceClient.EnterSpeakingStateAsync(new SpeakingProperties(SpeakingFlags.Microphone),
+            cancellationToken: ct);
+        await using var voiceStream = voiceClient.CreateVoiceStream();
+        await using var opusStream = new OpusEncodeStream(voiceStream, PcmFormat.Short, VoiceChannels.Stereo,
+            OpusApplication.Audio);
+
+        CloseEncodingProcess();
+        var process = FFmpegProvider.StartEncodeProcess(sourceUrl);
+        lock (_processLock) { State.EncodingProcess = process; }
+
+        await using var registration = ct.Register(CloseEncodingProcess);
+
+        try
+        {
+            await process.StandardOutput.BaseStream.CopyToAsync(opusStream, ct);
+            await opusStream.FlushAsync(ct);
+        }
+        catch (Exception) when (ct.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(ct);
+        }
+        finally
+        {
+            CloseEncodingProcess();
+        }
+    }
+
+    private void CloseEncodingProcess()
+    {
+        var process = State.EncodingProcess;
+        if (process == null) return;
+
+        lock (_processLock)
+        {
+            if (!ReferenceEquals(State.EncodingProcess, process)) return;
+            State.EncodingProcess = null;
+        }
+
+        try
+        {
+            process.SendSignalContinue();
+            process.SendSignalClose();
+        }
+        catch
+        {
+            // ignore
+        }
+
+        try { process.Dispose(); }
+        catch
+        {
+            // ignore
         }
     }
 
     public async Task SkipTo(Guid? itemId, CancellationToken ct = default)
     {
-        using var scope = serviceScopeFactory.CreateScope();
-        var queueRepo = scope.ServiceProvider.GetRequiredService<ITrackQueueRepository>();
+        await WithRepo(async x =>
+        {
+            var queue = await x.GetOrCreate(State.GuildId, ct);
+            await x.SetCurrentItem(queue.Id, itemId, ct);
+        });
 
-        var queue = await queueRepo.GetOrCreate(State.GuildId, ct);
-        await queueRepo.SetCurrentItem(queue.Id, itemId, ct);
+        CancellationTokenSource? trackCts;
+        lock (_gate)
+        {
+            if (State.Status == MusicPlayerStatus.Stopped) return;
 
-        State.IsSkipped = true;
-        
-        try { _trackCts?.Cancel(); } catch (ObjectDisposedException) { }
+            State.IsSkipped = true;
+            trackCts = _trackCts;
+        }
+
+        Cancel(trackCts);
     }
 
-    public async Task SkipForward(CancellationToken ct = default)
+    public Task SkipForward(CancellationToken ct = default) =>
+        SkipRelative(item => item?.NextItemId, ct);
+
+    public Task SkipBackward(CancellationToken ct = default) =>
+        SkipRelative(item => item?.PrevItemId, ct);
+
+    private async Task SkipRelative(Func<TrackQueueItemDb?, Guid?> selector, CancellationToken ct)
     {
-        using var scope = serviceScopeFactory.CreateScope();
-        var queueRepo = scope.ServiceProvider.GetRequiredService<ITrackQueueRepository>();
+        var (hasCurrent, targetId) = await WithRepo(async x =>
+        {
+            var queue = await x.GetOrCreate(State.GuildId, ct);
+            if (queue.CurrentTrackId == null) return (false, null);
 
-        var queue = await queueRepo.GetOrCreate(State.GuildId, ct);
-        if (queue.CurrentTrackId == null) return;
-        var currentItem = await queueRepo.GetCurrentItem(queue.Id, ct);
-        
-        await SkipTo(currentItem?.NextItemId, ct);
-    }
+            var item = await x.GetCurrentItem(queue.Id, ct);
+            return (true, selector(item));
+        });
 
-    public async Task SkipBackward(CancellationToken ct = default)
-    {
-        using var scope = serviceScopeFactory.CreateScope();
-        var queueRepo = scope.ServiceProvider.GetRequiredService<ITrackQueueRepository>();
+        if (!hasCurrent) return;
 
-        var queue = await queueRepo.GetOrCreate(State.GuildId, ct);
-        if (queue.CurrentTrackId == null) return;
-
-        var currentItem = await queueRepo.GetCurrentItem(queue.Id, ct);
-
-        await SkipTo(currentItem?.PrevItemId, ct);
+        await SkipTo(targetId, ct);
     }
 
     public async Task Resume(CancellationToken ct = default)
     {
-        using var scope = serviceScopeFactory.CreateScope();
-        var queueRepo = scope.ServiceProvider.GetRequiredService<ITrackQueueRepository>();
+        var item = await GetCurrentItemIfAny(ct);
+        if (item == null) return;
 
-        var queue = await queueRepo.GetOrCreate(State.GuildId, ct);
-        if (queue.CurrentTrackId == null) return;
+        lock (_gate)
+        {
+            if (State.Status == MusicPlayerStatus.Stopped) return;
 
-        var currentItem = await queueRepo.GetCurrentItem(queue.Id, ct);
-        if (currentItem == null) return;
+            try { State.EncodingProcess?.SendSignalContinue(); }
+            catch (Exception ex) { logger.LogWarning(ex, "Failed to resume ffmpeg process"); }
 
-        State.EncodingProcess?.SendSignalContinue();
-        if (State.Status == MusicPlayerStatus.Paused) State.Status = MusicPlayerStatus.Playing;
+            if (State.Status == MusicPlayerStatus.Paused) State.Status = MusicPlayerStatus.Playing;
+        }
 
-        await SendPlayingNowMessage(currentItem);
+        await SendPlayingNowMessage(item);
     }
 
     public async Task Pause(CancellationToken ct = default)
     {
-        using var scope = serviceScopeFactory.CreateScope();
-        var queueRepo = scope.ServiceProvider.GetRequiredService<ITrackQueueRepository>();
+        var item = await GetCurrentItemIfAny(ct);
+        if (item == null) return;
 
-        var queue = await queueRepo.GetOrCreate(State.GuildId, ct);
-        if (queue.CurrentTrackId == null) return;
-
-        var currentItem = await queueRepo.GetCurrentItem(queue.Id, ct);
-        if (currentItem == null) return;
-
-        State.EncodingProcess?.SendSignalStop();
-        if (State.Status == MusicPlayerStatus.Playing) State.Status = MusicPlayerStatus.Paused;
-
-        await SendPlayingNowMessage(currentItem);
-    }
-
-    public void Stop()
-    {
-        State.Status = MusicPlayerStatus.Stopped;
-        try { _trackCts?.Cancel(); } catch (ObjectDisposedException) { }
-        CloseEncodingProcess();
-    }
-
-    private async Task PlayTrack(Stream opusStream, TrackQueueItemDb trackItem, CancellationToken ct = default)
-    {
-        CloseEncodingProcess();
-
-        var sourceUrl = await youtubeService.GetAudioStreamUrl(trackItem.Track.ExternalUrl, ct);
-
-        State.EncodingProcess = FFmpegProvider.StartEncodeProcess(sourceUrl);
-
-        try
+        lock (_gate)
         {
-            await State.EncodingProcess.StandardOutput.BaseStream.CopyToAsync(opusStream, ct);
-        }
-        catch (OperationCanceledException)
-        {
-            // ignore
-        }
-        catch (Exception ex)
-        {
-            await SendErrorMessage(trackItem, ex.Message);
+            if (State.Status == MusicPlayerStatus.Stopped) return;
+
+            try { State.EncodingProcess?.SendSignalStop(); }
+            catch (Exception ex) { logger.LogWarning(ex, "Failed to pause ffmpeg process"); }
+
+            if (State.Status == MusicPlayerStatus.Playing) State.Status = MusicPlayerStatus.Paused;
         }
 
-        await opusStream.FlushAsync(CancellationToken.None);
-
-        CloseEncodingProcess();
+        await SendPlayingNowMessage(item);
     }
 
+    private Task<TrackQueueItemDb?> GetCurrentItemIfAny(CancellationToken ct) =>
+        WithRepo<TrackQueueItemDb?>(async x =>
+        {
+            var queue = await x.GetOrCreate(State.GuildId, ct);
+            if (queue.CurrentTrackId == null) return null;
+            return await x.GetCurrentItem(queue.Id, ct);
+        });
+    
     private async Task SendPlayingNowMessage(TrackQueueItemDb trackItem)
     {
         try
@@ -250,18 +503,9 @@ public class MusicPlayer(
         }
     }
 
-    private async Task DeletePlayingNowMessage()
-    {
-        if (State.PlayingNowMessage != null)
-        {
-            await State.PlayingNowMessage.DeleteAsync();
-            State.PlayingNowMessage = null;
-        }
-    }
-
     private async Task SendErrorMessage(TrackQueueItemDb trackItem, string errorMessage)
     {
-        if (State.TextChannel != null)
+        try
         {
             await SendMessage(new MessageProperties()
                     .WithContent($"Ошибка воспроизведения трека " +
@@ -269,67 +513,90 @@ public class MusicPlayer(
                                  $"\n{errorMessage}"),
                 CancellationToken.None);
         }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "Error in SendErrorMessage");
+        }
+    }
+
+    private async Task DeletePlayingNowMessage()
+    {
+        var message = State.PlayingNowMessage;
+        State.PlayingNowMessage = null;
+        if (message == null) return;
+
+        try
+        {
+            await message.DeleteAsync();
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(ex, "Could not delete playing-now message");
+        }
     }
 
     private async Task<RestMessage?> SendMessage(MessageProperties messageProperties, CancellationToken ct)
     {
-        RestMessage? message = null;
-        if (State.CommandInteractionToReply != null)
+        var commandInteraction = State.CommandInteractionToReply;
+        if (commandInteraction != null)
         {
+            State.CommandInteractionToReply = null;
+
             await DeletePlayingNowMessage();
-            message = await State.CommandInteractionToReply.SendFollowupMessageAsync(new InteractionMessageProperties()
+            return await commandInteraction.SendFollowupMessageAsync(new InteractionMessageProperties()
                 .WithContent(messageProperties.Content)
                 .WithEmbeds(messageProperties.Embeds)
                 .AddComponents(messageProperties.Components ?? []), cancellationToken: ct);
-            State.CommandInteractionToReply = null;
         }
-        else if (State.ButtonInteractionToReply != null)
-        {
-            if (State.PlayingNowMessage == null)
-                State.PlayingNowMessage = await State.TextChannel!.SendMessageAsync(messageProperties, cancellationToken: ct);
 
-            message = await State.PlayingNowMessage.ModifyAsync(a =>
-                a.WithContent(messageProperties.Content)
-                    .WithEmbeds(messageProperties.Embeds)
-                    .AddComponents(messageProperties.Components ?? []), cancellationToken: ct);
-            await State.ButtonInteractionToReply.SendResponseAsync(InteractionCallback.DeferredModifyMessage,
-                cancellationToken: ct);
+        var buttonInteraction = State.ButtonInteractionToReply;
+        if (buttonInteraction != null)
+        {
             State.ButtonInteractionToReply = null;
+
+            try
+            {
+                await buttonInteraction.SendResponseAsync(InteractionCallback.DeferredModifyMessage,
+                    cancellationToken: ct);
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "Failed to acknowledge button interaction");
+            }
+
+            var existing = State.PlayingNowMessage;
+            if (existing != null)
+            {
+                return await existing.ModifyAsync(a =>
+                    a.WithContent(messageProperties.Content)
+                        .WithEmbeds(messageProperties.Embeds)
+                        .AddComponents(messageProperties.Components ?? []), cancellationToken: ct);
+            }
+
+            if (State.TextChannel != null)
+                return await State.TextChannel.SendMessageAsync(messageProperties, cancellationToken: ct);
+
+            return null;
         }
-        else if (State.TextChannel != null)
+
+        if (State.TextChannel != null)
         {
             await DeletePlayingNowMessage();
-            message = await State.TextChannel.SendMessageAsync(messageProperties, cancellationToken: ct);
+            return await State.TextChannel.SendMessageAsync(messageProperties, cancellationToken: ct);
         }
 
-        return message;
+        return null;
     }
-    
+
     private async Task<T> WithRepo<T>(Func<ITrackQueueRepository, Task<T>> action)
     {
         using var scope = serviceScopeFactory.CreateScope();
         return await action(scope.ServiceProvider.GetRequiredService<ITrackQueueRepository>());
     }
-    
+
     private async Task WithRepo(Func<ITrackQueueRepository, Task> action)
     {
         using var scope = serviceScopeFactory.CreateScope();
         await action(scope.ServiceProvider.GetRequiredService<ITrackQueueRepository>());
-    }
-
-    private void CloseEncodingProcess()
-    {
-        try
-        {
-            State.EncodingProcess?.SendSignalContinue();
-            State.EncodingProcess?.SendSignalClose();
-        }
-        catch
-        {
-            // ignored
-        }
-
-        State.EncodingProcess?.Dispose();
-        State.EncodingProcess = null;
     }
 }

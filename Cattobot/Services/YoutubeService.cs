@@ -18,31 +18,44 @@ public partial class YoutubeService(IMemoryCache cache) : IYoutubeService
     private readonly YoutubeClient _youtube = new();
 
     private static readonly HttpClient Http = new();
+    private readonly SemaphoreSlim _semaphore = new(1, 1);
 
     private const string YoutubeSearchUrl =
         "https://suggestqueries-clients6.youtube.com/complete/search?ds=yt&hl=en&gl=nl&client=youtube&gs_ri=youtube&tok=&h=180&w=320&ytvs=1&gs_id=5&q={0}&cp={1}";
 
     public async Task<string> GetAudioStreamUrl(string url, CancellationToken ct)
     {
+        await _semaphore.WaitAsync(ct);
+        
         var videoId = VideoId.Parse(url);
         var cacheKey = $"yt:audio:{videoId}";
 
         if (cache.TryGetValue(cacheKey, out string? cached) && !string.IsNullOrEmpty(cached))
+        {
+            _semaphore.Release();
             return cached;
+        }
 
-        var manifest = await _youtube.Videos.Streams.GetManifestAsync(videoId, ct);
-        var audio = manifest.GetAudioOnlyStreams().ToList();
+        try
+        {
+            var manifest = await _youtube.Videos.Streams.GetManifestAsync(videoId, ct);
+            var audio = manifest.GetAudioOnlyStreams().ToList();
 
-        // Prefer Opus near 128 kbps: small download, cheap to decode.
-        var stream = audio
-                         .Where(s => s.AudioCodec.Contains("opus", StringComparison.OrdinalIgnoreCase))
-                         .OrderBy(BitrateDistance)
-                         .FirstOrDefault()
-                     ?? audio.OrderBy(BitrateDistance).FirstOrDefault()
-                     ?? throw new InvalidOperationException("No audio-only streams found for this video");
+            // Prefer Opus near 128 kbps: small download, cheap to decode.
+            var stream = audio
+                             .Where(s => s.AudioCodec.Contains("opus", StringComparison.OrdinalIgnoreCase))
+                             .OrderBy(BitrateDistance)
+                             .FirstOrDefault()
+                         ?? audio.OrderBy(BitrateDistance).FirstOrDefault()
+                         ?? throw new InvalidOperationException("No audio-only streams found for this video");
 
-        cache.Set(cacheKey, stream.Url, GetCacheExpiration(stream.Url));
-        return stream.Url;
+            cache.Set(cacheKey, stream.Url, GetCacheExpiration(stream.Url));
+            return stream.Url;
+        }
+        finally
+        {
+            _semaphore.Release();
+        }
     }
 
     public async Task<Video> GetYoutubeVideoInfo(string uri, CancellationToken ct = default)
