@@ -17,7 +17,7 @@ FROM base AS final
 WORKDIR /app
 
 RUN apt update
-RUN apt install -y --no-install-recommends libsodium23 libopus0 libopus-dev ffmpeg ca-certificates curl python3 unzip
+RUN apt install -y --no-install-recommends libsodium23 libsodium-dev libopus0 libopus-dev ffmpeg ca-certificates curl unzip
 RUN rm -rf /var/lib/apt/lists/*
 
 RUN curl -L https://github.com/discord/libdave/releases/download/v1.2.2%2Fcpp/libdave-Linux-X64-boringssl.zip -o /usr/libdave.zip

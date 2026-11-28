@@ -8,16 +8,18 @@ public static class FFmpegProvider
     {
         var startInfo = new ProcessStartInfo("ffmpeg")
         {
-            RedirectStandardOutput = true
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = false,
+            CreateNoWindow = true,
         };
 
         foreach (var arg in new[]
                  {
+                     "-nostdin", "-loglevel", "warning",
+                     "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
                      "-i", input,
-                     "-f", BitConverter.IsLittleEndian ? "f32le" : "f32be",
-                     "-ar", "48000",
-                     "-ac", "2",
-                     "pipe:1",
+                     "-vn", "-ar", "48000", "-ac", "2", "-f", "s16le", "pipe:1"
                  })
             startInfo.ArgumentList.Add(arg);
 
