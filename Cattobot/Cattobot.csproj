@@ -60,10 +60,6 @@
     </ItemGroup>
 
     <ItemGroup>
-        <None Include="libdave.so" CopyToOutputDirectory="Always" />
-    </ItemGroup>
-
-    <ItemGroup>
       <Content Include="..\.dockerignore">
         <Link>.dockerignore</Link>
       </Content>
