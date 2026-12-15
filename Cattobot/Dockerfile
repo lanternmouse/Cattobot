@@ -20,7 +20,7 @@ RUN apt update
 RUN apt install -y --no-install-recommends libsodium23 libsodium-dev libopus0 libopus-dev ffmpeg ca-certificates curl unzip
 RUN rm -rf /var/lib/apt/lists/*
 
-RUN curl -L https://github.com/discord/libdave/releases/download/v1.2.2%2Fcpp/libdave-Linux-X64-boringssl.zip -o /usr/libdave.zip
+RUN curl -L https://github.com/discord/libdave/releases/download/v1.3.0%2Fcpp/libdave-Linux-X64-boringssl.zip -o /usr/libdave.zip
 RUN unzip /usr/libdave.zip -d /usr/
 RUN rm /usr/libdave.zip
 
